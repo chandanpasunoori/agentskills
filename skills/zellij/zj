@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+# zj: safe helpers for driving zellij from an agent. Usage and rules: SKILL.md next to this file.
+#
+# Exit codes: 0 ok · 1 usage / not found / ambiguous · 2 zellij or jq failed · 3 pane gone · 124 timeout
+# A command's own exit status is printed (exit=N), never returned, so it can't be confused with these.
+# Written for bash 3.2 (macOS /bin/bash): no mapfile, no ${x,,}, no set -u with arrays.
+
+set -o pipefail
+
+ZJ=(zellij)
+if [ "${1:-}" = "-s" ]; then
+  [ -n "${2:-}" ] || { echo "zj: -s needs a session name" >&2; exit 1; }
+  ZJ=(zellij --session "$2"); shift 2
+fi
+
+# pid: "terminal_N" / "plugin_N" for a list-panes entry (terminal and plugin ids overlap numerically)
+JQDEF='def pid: (if .is_plugin then "plugin_" else "terminal_" end) + (.id|tostring);'
+
+die() { echo "zj: $*" >&2; exit 1; }
+command -v jq >/dev/null || { echo "zj: jq not found" >&2; exit 2; }
+
+norm() {
+  case "$1" in
+    terminal_*|plugin_*) echo "$1" ;;
+    ''|*[!0-9]*) die "bad pane id '$1' (want terminal_N, plugin_N or N)" ;;
+    *) echo "terminal_$1" ;;
+  esac
+}
+
+panes() {
+  local out
+  out=$("${ZJ[@]}" action list-panes -a -j 2>&1) || { echo "zj: list-panes failed: $out" >&2; return 2; }
+  printf '%s' "$out"
+}
+
+# pane ID → that pane's JSON; 3 if it doesn't exist (zellij actions on missing panes silently "succeed")
+pane() {
+  local id j p
+  id=$(norm "$1") || return 1
+  j=$(panes) || return 2
+  p=$(jq -c --arg id "$id" "$JQDEF"' .[] | select(pid==$id)' <<<"$j") || { echo "zj: jq failed" >&2; return 2; }
+  [ -n "$p" ] || { echo "zj: no pane $id" >&2; return 3; }
+  printf '%s\n' "$p"
+}
+
+clients() { # "CLIENT_ID PANE_ID" per attached client: a focus snapshot
+  local out
+  out=$("${ZJ[@]}" action list-clients 2>&1) || { echo "zj: list-clients failed: $out" >&2; return 2; }
+  printf '%s\n' "$out" | awk 'NR>1 && NF {print $1, $2}'
+}
+
+timeout_arg() { case "$1" in ''|*[!0-9]*) die "--timeout wants whole seconds, got '$1'" ;; esac; }
+
+cmd_self() {
+  [ -n "${ZELLIJ_PANE_ID:-}" ] || die "not inside zellij (ZELLIJ_PANE_ID unset)"
+  local p
+  p=$(pane "terminal_$ZELLIJ_PANE_ID") || exit $?
+  jq -r --arg s "${ZELLIJ_SESSION_NAME:-?}" \
+    '"session=\($s) pane=terminal_\(.id) tab=\(.tab_id) tab_name=\(.tab_name)"' <<<"$p"
+}
+
+cmd_find() {
+  [ -n "${1:-}" ] || die "usage: zj find NAME"
+  local j ids n
+  j=$(panes) || exit 2
+  ids=$(jq -r --arg t "$1" "$JQDEF"' .[] | select(.title==$t and (.is_selectable // true)) | pid' <<<"$j") || exit 2
+  n=$(printf '%s' "$ids" | grep -c . || true)
+  [ "$n" -eq 0 ] && { echo "zj: no pane titled '$1'" >&2; exit 3; }
+  [ "$n" -gt 1 ] && { echo "zj: $n panes titled '$1': $(echo $ids)" >&2; exit 1; }
+  echo "$ids"
+}
+
+cmd_state() {
+  [ -n "${1:-}" ] || die "usage: zj state ID"
+  local p
+  p=$(pane "$1") || exit $?
+  jq "$JQDEF"' {
+      pane: pid, tab_id, tab_name, title, command: .terminal_command,
+      exited, exit_status, held: .is_held, focused: .is_focused, floating: .is_floating,
+      cwd: .pane_cwd,
+      shell: {phase: .command_state.phase, last_exit: .command_state.last.exit_code,
+              markers: .command_state.reports_markers},
+      attention: .attention.status,
+      claude: ([.program_status[]? | select(.app=="claude-code" and .id==null)
+                | {state, msg, updated_ms}] | first)
+    }' <<<"$p"
+}
+
+cmd_read() {
+  local id="" full="" n=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --full) full=1 ;;
+      -n) n="${2:-}"; shift ;;
+      *) id="$1" ;;
+    esac
+    shift
+  done
+  [ -n "$id" ] || die "usage: zj read ID [--full] [-n LINES]"
+  id=$(norm "$id") || exit 1
+  pane "$id" >/dev/null || exit $?
+  local args=(action dump-screen -p "$id") out
+  [ -n "$full" ] && args+=(--full)
+  out=$("${ZJ[@]}" "${args[@]}") || { echo "zj: dump-screen failed" >&2; exit 2; }
+  # strip trailing spaces and trailing blank lines, keep blank lines inside the output
+  out=$(printf '%s\n' "$out" | sed -e 's/[[:space:]]*$//' | awk 'NF {for (; b > 0; b--) print ""; print; next} {b++}')
+  if [ -n "$n" ]; then printf '%s\n' "$out" | tail -n "$n"; else printf '%s\n' "$out"; fi
+}
+
+# wait until a pane is finished: command pane exited · claude agent not Working · shell back at prompt
+cmd_wait() {
+  local id="" t=300
+  while [ $# -gt 0 ]; do
+    case "$1" in --timeout) t="${2:-}"; timeout_arg "$t"; shift ;; *) id="$1" ;; esac
+    shift
+  done
+  [ -n "$id" ] || die "usage: zj wait ID [--timeout SECONDS]"
+  local end=$(( $(date +%s) + t )) p r
+  while :; do
+    p=$(pane "$id") || exit $?
+    r=$(jq -r '
+      ([.program_status[]? | select(.app=="claude-code" and .id==null)] | first) as $c
+      | if .exited then "exited exit=\(.exit_status // "?")"
+        elif $c != null then (if $c.state == "Working" then "" else "claude=\($c.state) attention=\(.attention.status)" end)
+        elif .terminal_command == null and .command_state.reports_markers then
+          (if .command_state.phase == "Running" then "" else "shell=\(.command_state.phase) exit=\(.command_state.last.exit_code // "?")" end)
+        else "" end' <<<"$p") || exit 2
+    [ -n "$r" ] && { echo "$r"; exit 0; }
+    [ "$(date +%s)" -ge "$end" ] && { echo "zj: timeout after ${t}s waiting for $id" >&2; exit 124; }
+    sleep 1
+  done
+}
+
+# run a command line in an existing shell pane and wait for it to finish; prints exit=N
+cmd_sh() {
+  local id="" line="" t=300
+  while [ $# -gt 0 ]; do
+    case "$1" in --timeout) t="${2:-}"; timeout_arg "$t"; shift ;; *) if [ -z "$id" ]; then id="$1"; else line="$1"; fi ;; esac
+    shift
+  done
+  [ -n "$id" ] && [ -n "$line" ] || die "usage: zj sh ID 'command line' [--timeout SECONDS]"
+  id=$(norm "$id") || exit 1
+  local p markers base end
+  p=$(pane "$id") || exit $?
+  [ "$(jq -r '.exited' <<<"$p")" = "true" ] && die "$id has exited; it is not a live shell"
+  markers=$(jq -r '.command_state.reports_markers' <<<"$p")
+  # phase is only meaningful with shell markers; a `zellij run -- sh` pane always reads Running
+  [ "$markers" = "true" ] && [ "$(jq -r '.command_state.phase' <<<"$p")" = "Running" ] &&
+    die "$id is busy (a command is running)"
+  end=$(( $(date +%s) + t ))
+  if [ "$markers" = "true" ]; then
+    base=$(jq -r '.command_state.last.ended_ms // 0' <<<"$p")
+    "${ZJ[@]}" action write-chars -p "$id" "$line" && "${ZJ[@]}" action send-keys -p "$id" Enter || exit 2
+    while :; do
+      sleep 0.5
+      p=$(pane "$id") || exit $?
+      local r
+      r=$(jq -r --argjson b "$base" '
+        if (.command_state.last.ended_ms // 0) != $b and .command_state.phase != "Running"
+        then "exit=\(.command_state.last.exit_code // "?")" else "" end' <<<"$p") || exit 2
+      [ -n "$r" ] && { echo "$r"; exit 0; }
+      [ "$(date +%s)" -ge "$end" ] && { echo "zj: timeout after ${t}s; still running in $id" >&2; exit 124; }
+    done
+  else
+    # no shell integration: queue a sentinel line behind the command and look for its output
+    local nonce="$RANDOM$RANDOM" out code
+    "${ZJ[@]}" action write-chars -p "$id" "$line" && "${ZJ[@]}" action send-keys -p "$id" Enter &&
+      "${ZJ[@]}" action write-chars -p "$id" "echo __zj_${nonce}_\$?__" && "${ZJ[@]}" action send-keys -p "$id" Enter || exit 2
+    while :; do
+      sleep 0.5
+      pane "$id" >/dev/null || exit $?
+      out=$("${ZJ[@]}" action dump-screen --full -p "$id") || exit 2
+      code=$(printf '%s\n' "$out" | sed -n "s/^.*__zj_${nonce}_\([0-9][0-9]*\)__.*$/\1/p" | tail -1)
+      [ -n "$code" ] && { echo "exit=$code"; exit 0; }
+      [ "$(date +%s)" -ge "$end" ] && { echo "zj: timeout after ${t}s; no sentinel from $id" >&2; exit 124; }
+    done
+  fi
+}
+
+# send a message to an idle Claude Code agent pane and wait for its turn to end
+cmd_ask() {
+  local id="" msg="" t=900
+  while [ $# -gt 0 ]; do
+    case "$1" in --timeout) t="${2:-}"; timeout_arg "$t"; shift ;; *) if [ -z "$id" ]; then id="$1"; else msg="$1"; fi ;; esac
+    shift
+  done
+  [ -n "$id" ] && [ -n "$msg" ] || die "usage: zj ask ID 'message' [--timeout SECONDS]"
+  id=$(norm "$id") || exit 1
+  local p c base end
+  p=$(pane "$id") || exit $?
+  c=$(jq -c '[.program_status[]? | select(.app=="claude-code" and .id==null)] | first' <<<"$p")
+  [ "$c" = "null" ] && die "$id reports no claude-code status; is it a Claude Code pane?"
+  [ "$(jq -r '.state' <<<"$c")" = "Working" ] && die "$id is still working; zj wait it first"
+  base=$(jq -r '.updated_ms' <<<"$c")
+  "${ZJ[@]}" action paste -p "$id" "$msg" || exit 2
+  sleep 0.3
+  "${ZJ[@]}" action send-keys -p "$id" Enter || exit 2
+  end=$(( $(date +%s) + t ))
+  while :; do
+    sleep 1
+    p=$(pane "$id") || exit $?
+    local r
+    r=$(jq -r --argjson b "$base" '
+      ([.program_status[]? | select(.app=="claude-code" and .id==null)] | first) as $c
+      | if $c != null and $c.updated_ms != $b and $c.state != "Working"
+        then "claude=\($c.state) attention=\(.attention.status)" else "" end' <<<"$p") || exit 2
+    [ -n "$r" ] && { echo "$r"; exit 0; }
+    [ "$(date +%s)" -ge "$end" ] && { echo "zj: timeout after ${t}s; $id still working" >&2; exit 124; }
+  done
+}
+
+# new tab in the background: zj tab NAME [--cwd DIR] [-- CMD...]; prints tab=ID pane=terminal_N
+cmd_tab() {
+  local name="" cwd=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --cwd) cwd="${2:-}"; shift ;;
+      --) shift; break ;;
+      *) name="$1" ;;
+    esac
+    shift
+  done
+  [ -n "$name" ] || die "usage: zj tab NAME [--cwd DIR] [-- CMD ARGS...]"
+  local before after t j pid i
+  before=$(clients) || exit 2
+  [ -n "$before" ] || die "no client is attached; new-tab tabs close immediately in a detached session (define tabs in its layout instead)"
+  local args=(action new-tab --no-focus --name "$name")
+  [ -n "$cwd" ] && args+=(--cwd "$cwd")
+  if [ $# -gt 0 ]; then args+=(-- "$@"); fi
+  t=$("${ZJ[@]}" "${args[@]}") || { echo "zj: new-tab failed" >&2; exit 2; }
+  case "$t" in ''|*[!0-9]*) echo "zj: unexpected new-tab output '$t'" >&2; exit 2 ;; esac
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    j=$(panes) || exit 2
+    pid=$(jq -r --argjson t "$t" '[.[] | select(.is_plugin==false and .tab_id==$t)] | first | if . then "terminal_\(.id)" else "" end' <<<"$j") || exit 2
+    [ -n "$pid" ] && break
+    sleep 0.3
+  done
+  [ -n "$pid" ] || { echo "zj: tab $t has no terminal pane (it may have closed)" >&2; exit 2; }
+  after=$(clients) || exit 2
+  [ "$before" = "$after" ] || echo "zj: WARNING focus moved (before: $(echo $before) · after: $(echo $after)); put the user back with go-to-tab-by-id" >&2
+  echo "tab=$t pane=$pid"
+}
+
+usage() {
+  cat <<'EOF'
+zj [-s SESSION] COMMAND
+  self                          this pane, its tab id and the session
+  find NAME                     pane id of the one pane titled NAME
+  state ID                      summary: exited/exit, shell phase, claude state, tab, cwd
+  read ID [--full] [-n N]       pane text (viewport, or scrollback with --full), blank tail trimmed
+  wait ID [--timeout S]         until command exited / agent not Working / shell at prompt (300s)
+  sh ID 'cmd' [--timeout S]     run cmd in a live shell pane, wait, print exit=N (300s)
+  ask ID 'msg' [--timeout S]    send msg to an idle Claude Code pane, wait for its turn (900s)
+  tab NAME [--cwd D] [-- CMD]   background tab; prints tab=ID pane=terminal_N; warns if focus moved
+  clients                       CLIENT_ID PANE_ID per attached client (focus snapshot)
+exit: 0 ok · 1 usage/not found · 2 zellij/jq failed · 3 pane gone · 124 timeout
+EOF
+}
+
+sub="${1:-}"; [ $# -gt 0 ] && shift
+case "$sub" in
+  self) cmd_self "$@" ;;
+  find) cmd_find "$@" ;;
+  state) cmd_state "$@" ;;
+  read) cmd_read "$@" ;;
+  wait) cmd_wait "$@" ;;
+  sh) cmd_sh "$@" ;;
+  ask) cmd_ask "$@" ;;
+  tab) cmd_tab "$@" ;;
+  clients) clients ;;
+  ''|-h|--help|help) usage ;;
+  *) usage >&2; exit 1 ;;
+esac
